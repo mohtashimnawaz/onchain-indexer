@@ -16,7 +16,7 @@ This initial version does not assume an Anchor IDL or event format. Logs are ret
 2. Start PostgreSQL: `docker compose up -d postgres`
 3. Start the indexer: `cargo run`
 
-Migrations are applied automatically at startup. `START_SLOT` defaults to `0`, which requests all available history for the program on first run. Set it to a recent slot to constrain the initial backfill. The database checkpoint stores the last committed transaction signature; event rows and checkpoint updates are committed in one transaction.
+Migrations are applied automatically at startup. `START_SLOT` defaults to `0`, which requests all available history for the program on first run. Set it to a recent slot to constrain the initial backfill. `MAX_BACKFILL_SIGNATURES` bounds the in-memory signature batch (default `100000`); if exceeded, the indexer stops without advancing the checkpoint so you can set `START_SLOT` or raise the limit. The database checkpoint stores the last committed transaction signature; each transaction's event rows and checkpoint update are committed in one transaction.
 
 ## API
 

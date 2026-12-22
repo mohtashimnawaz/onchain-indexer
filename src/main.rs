@@ -7,7 +7,7 @@ mod storage;
 use anyhow::{Context, Result};
 use config::Config;
 use sqlx::postgres::PgPoolOptions;
-use std::{net::SocketAddr, time::Duration};
+use std::net::SocketAddr;
 use tokio::sync::mpsc;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;

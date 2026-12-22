@@ -8,7 +8,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::PgPool;
-use std::time::Duration;
+use std::{error::Error, fmt, time::Duration};
 use tokio::{net::TcpStream, sync::mpsc, time::sleep};
 use tokio_tungstenite::{
     connect_async,
@@ -18,18 +18,29 @@ use tokio_tungstenite::{
 use tracing::{info, warn};
 
 #[derive(Clone, Debug)]
-enum StreamEvent {
+pub(crate) enum StreamEvent {
     Connected,
     Notification(Notification),
 }
 
 #[derive(Clone, Debug)]
-struct Notification {
+pub(crate) struct Notification {
     slot: u64,
     signature: String,
     logs: Vec<String>,
     error: Option<Value>,
 }
+
+#[derive(Debug)]
+struct FatalBackfillError(String);
+
+impl fmt::Display for FatalBackfillError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl Error for FatalBackfillError {}
 
 #[derive(Deserialize)]
 struct WsEnvelope {
@@ -75,11 +86,19 @@ pub async fn run(
             Ok(StreamEvent::Connected) => {
                 let mut backoff = Duration::from_secs(1);
                 loop {
-                    let checkpoint = storage::load_checkpoint(&pool, &config.indexer_id).await?;
-                    match backfill(&rpc, &config, &pool, checkpoint).await {
+                    let result = async {
+                        let checkpoint =
+                            storage::load_checkpoint(&pool, &config.indexer_id).await?;
+                        backfill(&rpc, &config, &pool, checkpoint).await
+                    }
+                    .await;
+                    match result {
                         Ok(()) => break,
                         Err(error) => {
                             warn!(error = %error, "backfill failed; retrying");
+                            if error.downcast_ref::<FatalBackfillError>().is_some() {
+                                return Err(error);
+                            }
                             sleep(backoff).await;
                             backoff = (backoff * 2).min(Duration::from_secs(30));
                         }
@@ -87,7 +106,24 @@ pub async fn run(
                 }
             }
             Ok(StreamEvent::Notification(notification)) => {
-                commit_notification(&pool, &config.indexer_id, notification).await?;
+                let mut backoff = Duration::from_secs(1);
+                loop {
+                    match commit_notification(
+                        &pool,
+                        &config.indexer_id,
+                        &config.program_id,
+                        notification.clone(),
+                    )
+                    .await
+                    {
+                        Ok(()) => break,
+                        Err(error) => {
+                            warn!(error = %error, "event commit failed; retrying");
+                            sleep(backoff).await;
+                            backoff = (backoff * 2).min(Duration::from_secs(30));
+                        }
+                    }
+                }
             }
             Err(error) => warn!(error = %error, "WebSocket connection lost"),
         }
@@ -101,10 +137,12 @@ async fn backfill(
     pool: &PgPool,
     checkpoint: Option<Checkpoint>,
 ) -> Result<()> {
+    let checkpoint_slot = checkpoint.as_ref().map(|checkpoint| checkpoint.slot);
     let checkpoint_signature = checkpoint.and_then(|checkpoint| checkpoint.signature);
     let mut before: Option<String> = None;
     let mut found_checkpoint = checkpoint_signature.is_none();
-    let mut scanned = 0_u64;
+    let mut signatures_to_process = Vec::new();
+    let mut reached_start_slot = false;
 
     loop {
         let page = rpc
@@ -112,10 +150,11 @@ async fn backfill(
             .await?;
         if page.is_empty() {
             if !found_checkpoint {
-                bail!(
+                return Err(FatalBackfillError(format!(
                     "checkpoint signature {} was not found in RPC history; refusing to advance without verifying the gap",
                     checkpoint_signature.as_deref().unwrap_or_default()
-                );
+                ))
+                .into());
             }
             break;
         }
@@ -130,40 +169,60 @@ async fn backfill(
                     start_slot = config.start_slot,
                     "backfill reached configured start slot"
                 );
-                return Ok(());
+                reached_start_slot = true;
+                break;
             }
-
-            let Some(transaction) = rpc.transaction_logs(&signature.signature).await? else {
-                bail!(
-                    "transaction {} is unavailable from the RPC provider; refusing to checkpoint past it",
-                    signature.signature
-                );
-            };
-            commit_signature(
-                pool,
-                &config.indexer_id,
-                signature,
-                transaction.slot,
-                transaction.logs,
-                transaction.error,
-            )
-            .await?;
-            scanned += 1;
+            signatures_to_process.push(signature.clone());
+            if signatures_to_process.len() > config.max_backfill_signatures {
+                return Err(FatalBackfillError(format!(
+                    "backfill exceeds MAX_BACKFILL_SIGNATURES={} before reaching a checkpoint or START_SLOT; increase the limit or set START_SLOT",
+                    config.max_backfill_signatures
+                ))
+                .into());
+            }
         }
 
-        if found_checkpoint {
+        if found_checkpoint || reached_start_slot {
             break;
         }
-        before = page.last().map(|signature| signature.signature.clone());
+        let next_before = page.last().map(|signature| signature.signature.clone());
+        if next_before.as_deref() == before.as_deref() {
+            bail!("Solana RPC pagination did not advance");
+        }
+        before = next_before;
     }
 
-    info!(scanned, "backfill complete");
+    signatures_to_process.reverse();
+    for signature in &signatures_to_process {
+        let Some(transaction) = rpc.transaction_logs(&signature.signature).await? else {
+            bail!(
+                "transaction {} is unavailable from the RPC provider; refusing to checkpoint past it",
+                signature.signature
+            );
+        };
+        commit_signature(
+            pool,
+            &config.indexer_id,
+            &config.program_id,
+            signature,
+            transaction.slot,
+            transaction.logs,
+            transaction.error,
+        )
+        .await?;
+    }
+
+    info!(
+        scanned = signatures_to_process.len(),
+        checkpoint_slot, "backfill complete"
+    );
     Ok(())
 }
 
 async fn commit_notification(
     pool: &PgPool,
     indexer_id: &str,
+    program_id: &str,
     notification: Notification,
 ) -> Result<()> {
     let signature = SignatureInfo {
@@ -173,6 +232,7 @@ async fn commit_notification(
     commit_signature(
         pool,
         indexer_id,
+        program_id,
         &signature,
         notification.slot,
         notification.logs,
@@ -184,15 +244,15 @@ async fn commit_notification(
 async fn commit_signature(
     pool: &PgPool,
     indexer_id: &str,
+    program_id: &str,
     signature: &SignatureInfo,
     slot: u64,
     logs: Vec<String>,
     error: Option<Value>,
 ) -> Result<()> {
     let slot = i64::try_from(slot).context("Solana slot exceeds PostgreSQL BIGINT")?;
-    let events = logs
+    let events = target_program_logs(logs, program_id)
         .into_iter()
-        .enumerate()
         .map(|(index, raw_log)| {
             let log_index =
                 i32::try_from(index).context("transaction log index exceeds PostgreSQL INT")?;
@@ -227,6 +287,41 @@ fn classify_log(raw_log: &str) -> String {
         return "program_data".to_owned();
     }
     "program_log".to_owned()
+}
+
+fn target_program_logs(logs: Vec<String>, target_program: &str) -> Vec<(usize, String)> {
+    let mut stack = Vec::new();
+    let mut target_logs = Vec::new();
+
+    for (index, line) in logs.into_iter().enumerate() {
+        if let Some(program) = line
+            .strip_prefix("Program ")
+            .and_then(|line| line.split_once(" invoke [").map(|(program, _)| program))
+        {
+            stack.push(program.to_owned());
+            continue;
+        }
+
+        if let Some(program) = line.strip_prefix("Program ").and_then(|line| {
+            line.strip_suffix(" success")
+                .or_else(|| line.split_once(" failed: ").map(|(program, _)| program))
+        }) {
+            if stack.last().is_some_and(|active| active == program) {
+                stack.pop();
+            }
+            continue;
+        }
+
+        if stack.last().is_some_and(|active| active == target_program)
+            && (line.starts_with("Program log: ")
+                || line.starts_with("Program data: ")
+                || line.starts_with(&format!("Program return: {target_program} ")))
+        {
+            target_logs.push((index, line));
+        }
+    }
+
+    target_logs
 }
 
 pub async fn websocket_loop(config: Config, sender: mpsc::Sender<Result<StreamEvent>>) {
@@ -341,7 +436,7 @@ async fn listen(mut socket: Ws, sender: &mpsc::Sender<Result<StreamEvent>>) -> R
 
 #[cfg(test)]
 mod tests {
-    use super::classify_log;
+    use super::{classify_log, target_program_logs};
 
     #[test]
     fn classifies_event_labels_without_decoding_payloads() {
@@ -351,5 +446,24 @@ mod tests {
         );
         assert_eq!(classify_log("Program data: AQID"), "program_data");
         assert_eq!(classify_log("Program 111 success"), "program_log");
+    }
+
+    #[test]
+    fn keeps_only_logs_emitted_by_the_selected_program() {
+        let target = "Target111111111111111111111111111111111";
+        let logs = vec![
+            format!("Program {target} invoke [1]"),
+            "Program log: Transfer: 5".to_owned(),
+            "Program Other11111111111111111111111111111111 invoke [2]".to_owned(),
+            "Program log: unrelated".to_owned(),
+            "Program Other11111111111111111111111111111111 success".to_owned(),
+            "Program data: AQID".to_owned(),
+            format!("Program {target} success"),
+        ];
+
+        let indexed = target_program_logs(logs, target);
+        assert_eq!(indexed.len(), 2);
+        assert_eq!(indexed[0], (1, "Program log: Transfer: 5".to_owned()));
+        assert_eq!(indexed[1], (5, "Program data: AQID".to_owned()));
     }
 }

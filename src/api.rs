@@ -37,11 +37,11 @@ pub async fn serve(pool: PgPool, address: SocketAddr) -> anyhow::Result<()> {
 }
 
 async fn health(State(pool): State<PgPool>) -> Result<&'static str, StatusCode> {
-    sqlx::query("SELECT 1")
-        .execute(&pool)
-        .await
-        .map(|_| "ok")
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    if let Err(error) = sqlx::query("SELECT 1").execute(&pool).await {
+        tracing::error!(error = %error, "health check database query failed");
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok("ok")
 }
 
 async fn events(
@@ -62,7 +62,10 @@ async fn events(
     .bind(limit)
     .fetch_all(&pool)
     .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .map_err(|error| {
+        tracing::error!(error = %error, "event query failed");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
 
     let events = rows
         .into_iter()

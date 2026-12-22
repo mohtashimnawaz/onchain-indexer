@@ -11,6 +11,7 @@ pub struct Config {
     pub api_addr: String,
     pub start_slot: u64,
     pub channel_capacity: usize,
+    pub max_backfill_signatures: usize,
 }
 
 impl Config {
@@ -29,6 +30,12 @@ impl Config {
         if channel_capacity == 0 {
             bail!("CHANNEL_CAPACITY must be greater than zero");
         }
+        let max_backfill_signatures = value_or("MAX_BACKFILL_SIGNATURES", "100000")
+            .parse::<usize>()
+            .context("MAX_BACKFILL_SIGNATURES must be a positive integer")?;
+        if max_backfill_signatures == 0 {
+            bail!("MAX_BACKFILL_SIGNATURES must be greater than zero");
+        }
 
         Ok(Self {
             database_url: required("DATABASE_URL")?,
@@ -41,6 +48,7 @@ impl Config {
                 .parse()
                 .context("START_SLOT must be a non-negative integer")?,
             channel_capacity,
+            max_backfill_signatures,
         })
     }
 }
